@@ -11,8 +11,16 @@ from pydantic import BaseModel
 
 from race_sim import RaceSimulator
 from agents import engineer_callout, commentary_answer, strategist_score, oracle_generate
-
+import fastf1
 import os
+import traceback
+
+# Configure FastF1 cache to use /tmp for Cloud Run compatibility
+CACHE_DIR = "/tmp/fastf1_cache"
+if not os.path.exists(CACHE_DIR):
+    os.makedirs(CACHE_DIR)
+fastf1.Cache.enable_cache(CACHE_DIR)
+
 from fastapi.staticfiles import StaticFiles
 
 app = FastAPI()
@@ -81,31 +89,35 @@ sim.on_event(on_sim_event)
 
 @app.on_event("startup")
 async def startup():
-    # Load Monaco track layout for the live simulator on startup
-    def load_monaco():
-        try:
-            session = fastf1.get_session(2023, 'Monaco', 'Race')
-            session.load(telemetry=True, weather=False, messages=False)
-            fastest = session.laps.pick_fastest()
-            tel = fastest.get_telemetry()
-            x_vals = tel['X'].tolist()[::3]
-            y_vals = tel['Y'].tolist()[::3]
-            return [{"x": x, "y": y} for x, y in zip(x_vals, y_vals)]
-        except Exception as e:
-            print(f"Startup: Failed to load Monaco layout: {e}")
-            return []
+    # Load Monaco track layout for the live simulator in the background
+    # to prevent blocking the startup health check in Cloud Run
+    async def init_simulator():
+        def load_monaco():
+            try:
+                session = fastf1.get_session(2023, 'Monaco', 'Race')
+                session.load(telemetry=True, weather=False, messages=False)
+                fastest = session.laps.pick_fastest()
+                tel = fastest.get_telemetry()
+                x_vals = tel['X'].tolist()[::3]
+                y_vals = tel['Y'].tolist()[::3]
+                return [{"x": x, "y": y} for x, y in zip(x_vals, y_vals)]
+            except Exception as e:
+                print(f"Startup: Failed to load Monaco layout: {e}")
+                return []
+                
+        layout = await asyncio.to_thread(load_monaco)
+        sim.state.circuit_layout = layout
+        asyncio.create_task(sim.run())
+        
+        # generate initial predictions after a brief delay so state is ready
+        async def gen():
+            await asyncio.sleep(5)
+            predictions.extend(json.loads(await oracle_generate(sim)))
+            await broadcast("predictions", {"items": predictions})
             
-    layout = await asyncio.to_thread(load_monaco)
-    sim.state.circuit_layout = layout
+        asyncio.create_task(gen())
 
-    asyncio.create_task(sim.run())
-    # generate initial predictions after a brief delay so state is ready
-    async def gen():
-        await asyncio.sleep(2)
-        global predictions
-        predictions = await oracle_generate(sim)
-        await broadcast("predictions", {"items": predictions})
-    asyncio.create_task(gen())
+    asyncio.create_task(init_simulator())
 
 
 @app.get("/stream")
