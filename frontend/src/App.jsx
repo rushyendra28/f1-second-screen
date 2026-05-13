@@ -9,6 +9,7 @@ import Ask from './components/Ask'
 import Historical from './components/Historical'
 import CircuitMap from './components/CircuitMap'
 import Schedule from './components/Schedule'
+import ErrorBoundary from './components/ErrorBoundary'
 
 const TABS = [
   { id: 'live', label: 'Live grid' },
@@ -32,6 +33,9 @@ export default function App() {
 
   return (
     <div className="layout-container">
+      {s.connectionState === 'reconnecting' && (
+        <div className="f1-reconnect-banner">Reconnecting to race...</div>
+      )}
       <header className="f1-header">
         <div>
           <h1 className="f1-title">F1 Second Screen</h1>
@@ -59,19 +63,19 @@ export default function App() {
           </div>
 
           {tab === 'live' && (
-            <>
+            <ErrorBoundary>
               {!s.isLiveRealLife && <div style={{background: 'rgba(255,255,255,0.05)', padding: '12px', marginBottom: '16px', borderRadius: '8px', textAlign: 'center', color: 'var(--text-muted)'}}>Demo Mode Active (No live race today)</div>}
               <CircuitMap race={s.race} />
               <LiveGrid race={s.race} />
-            </>
+            </ErrorBoundary>
           )}
-          {tab === 'predict' && <Predict predictions={s.predictions} settled={s.settled} score={s.score} />}
-          {tab === 'react' && <React_ reactions={s.reactions} race={s.race} lastMoment={s.lastMoment} />}
-          {tab === 'strategist' && <Strategist prompt={s.strategyPrompt} lastVerdict={s.lastVerdict} score={s.score} />}
-          {tab === 'historical' && <Historical />}
-          {tab === 'schedule' && <Schedule />}
+          {tab === 'predict' && <ErrorBoundary><Predict predictions={s.predictions} settled={s.settled} score={s.score} /></ErrorBoundary>}
+          {tab === 'react' && <ErrorBoundary><React_ reactions={s.reactions} race={s.race} lastMoment={s.lastMoment} /></ErrorBoundary>}
+          {tab === 'strategist' && <ErrorBoundary><Strategist prompt={s.strategyPrompt} lastVerdict={s.lastVerdict} score={s.score} /></ErrorBoundary>}
+          {tab === 'historical' && <ErrorBoundary><Historical /></ErrorBoundary>}
+          {tab === 'schedule' && <ErrorBoundary><Schedule /></ErrorBoundary>}
 
-          {tab !== 'historical' && tab !== 'schedule' && <Ask />}
+          {tab !== 'historical' && tab !== 'schedule' && <ErrorBoundary><Ask /></ErrorBoundary>}
         </div>
 
         <div>

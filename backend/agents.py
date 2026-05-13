@@ -4,12 +4,22 @@ Each uses the Anthropic SDK with tool-use loops.
 """
 import os
 import json
+from pathlib import Path
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from race_sim import RaceSimulator
 
 load_dotenv()
+
+# Load versioned prompts from files; fall back to empty string if file missing
+_PROMPT_DIR = Path(__file__).parent / "prompts"
+
+def _load_prompt(name: str) -> str:
+    try:
+        return (_PROMPT_DIR / name).read_text()
+    except OSError:
+        return ""
 
 client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
 MODEL = "gemini-2.5-flash"
@@ -142,7 +152,7 @@ async def run_agent(sim: RaceSimulator, system: str, user_message: str, max_turn
     return "[agent exceeded turn limit]"
 
 
-ENGINEER_SYS = """You are the race engineer agent for an F1 second-screen app. You produce short, urgent radio-style calls.
+ENGINEER_SYS = _load_prompt("engineer_v1.txt") or """You are the race engineer agent for an F1 second-screen app. You produce short, urgent radio-style calls.
 
 Style: like a real F1 engineer talking to a driver. Under 15 words. No fluff. Use driver codes (NOR, VER, LEC). Refer to gaps in seconds.
 
@@ -155,7 +165,7 @@ async def engineer_callout(sim: RaceSimulator, trigger: str) -> str:
     return await run_agent(sim, ENGINEER_SYS, prompt, max_turns=3)
 
 
-COMMENTARY_SYS = """You are an F1 commentary agent like Sky Sports' Crofty + Brundle combined. You answer fan questions in 2 sentences max.
+COMMENTARY_SYS = _load_prompt("commentary_v1.txt") or """You are an F1 commentary agent like Sky Sports' Crofty + Brundle combined. You answer fan questions in 2 sentences max.
 
 Style: knowledgeable, conversational, specific. Cite actual numbers (lap times, gaps, tyre ages) from the tools. Avoid generic answers.
 
@@ -167,7 +177,7 @@ async def commentary_answer(sim: RaceSimulator, question: str) -> str:
     return await run_agent(sim, COMMENTARY_SYS, question, max_turns=4)
 
 
-STRATEGIST_SYS = """You are the chief strategist agent. The user has made a pit-stop decision and you must judge it.
+STRATEGIST_SYS = _load_prompt("strategist_v1.txt") or """You are the chief strategist agent. The user has made a pit-stop decision and you must judge it.
 
 Process:
 1. Read the current race state.
@@ -192,7 +202,7 @@ async def strategist_score(sim: RaceSimulator, driver: str, user_action: str) ->
         return {"verdict": "neutral", "points": 0, "reasoning": raw[:200]}
 
 
-ORACLE_SYS = """You are the Oracle agent. You generate 4 predictions a fan can lock in for the next 10 laps of an F1 race.
+ORACLE_SYS = _load_prompt("oracle_v1.txt") or """You are the Oracle agent. You generate 4 predictions a fan can lock in for the next 10 laps of an F1 race.
 
 Process:
 1. Read current race state.

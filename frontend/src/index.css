@@ -2,6 +2,7 @@
 
 :root {
   --f1-red: #e10600;
+  --f1-green: #00ff64;
   --bg-dark: #0a0a0c;
   --bg-panel: rgba(25, 25, 30, 0.6);
   --bg-panel-hover: rgba(35, 35, 42, 0.8);
@@ -384,4 +385,29 @@ button {
   outline: none;
   border-color: var(--f1-red);
   box-shadow: 0 0 10px rgba(225, 6, 0, 0.2);
+}
+
+/* Reconnect banner */
+.f1-reconnect-banner {
+  position: fixed;
+  top: 1rem;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(255, 165, 0, 0.15);
+  color: #ffa500;
+  padding: 0.4rem 1.2rem;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 165, 0, 0.4);
+  font-size: 0.85rem;
+  font-weight: 600;
+  z-index: 1000;
+  animation: slidein 0.2s ease-out;
+}
+
+/* Respect user motion preferences */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
 }

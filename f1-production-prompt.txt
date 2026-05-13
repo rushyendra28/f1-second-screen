@@ -1,0 +1,1530 @@
+================================================================================
+PRODUCTION-READY F1 SECOND SCREEN — UPGRADE PROMPT (GEMINI-BASED)
+================================================================================
+
+Upgrade the existing F1 second-screen application at 
+https://github.com/rushyendra28/f1-second-screen to production-grade quality.
+
+The current app has four pillars (Live Grid, Predict, React, Strategist) with
+Gemini agents, FastAPI backend, React frontend. It runs on Google Cloud Run
+with a Dockerfile. Transform this into a production-ready application.
+
+REPO STRUCTURE (current state):
+- /backend — FastAPI, race_sim.py, agents.py (Gemini SDK), main.py
+- /frontend — React + Vite + vanilla CSS, SSE connection
+- Dockerfile — multi-stage build, frontend static + FastAPI backend
+- Already deployed to Cloud Run with GEMINI_API_KEY env var
+
+YOUR TASK: Make this production-grade without rewriting from scratch. Build on
+what exists. Add the missing production pieces, refactor where needed, but keep
+the core architecture (FastAPI + SSE + Gemini agents + React).
+
+
+================================================================================
+PHASE 1 — FOUNDATION (2-3 days)
+================================================================================
+
+## 1.1 Environment & Config Management
+
+ADD TO BACKEND:
+- Replace inline GEMINI_API_KEY reads with proper config layer
+- Create backend/config.py using pydantic-settings:
+
+```python
+from pydantic_settings import BaseSettings
+
+class Settings(BaseSettings):
+    gemini_api_key: str
+    environment: str = "production"  # dev, staging, production
+    database_url: str
+    redis_url: str
+    log_level: str = "INFO"
+    cors_origins: list[str] = ["https://yourdomain.com"]
+    max_agent_cost_per_session: float = 0.50
+    sentry_dsn: str | None = None
+    
+    class Config:
+        env_file = ".env"
+
+settings = Settings()
+```
+
+- Support .env.local for dev, Cloud Run env vars for prod
+- Never commit .env to git — add .env.example with dummy values
+
+
+## 1.2 Database Layer
+
+ADD POSTGRES:
+- Use Cloud SQL (Postgres 15) on GCP
+- Add to backend/requirements.txt: asyncpg, sqlalchemy[asyncio]>=2.0
+- Create backend/db.py with async session factory:
+
+```python
+from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
+from sqlalchemy.orm import sessionmaker
+
+engine = create_async_engine(settings.database_url, echo=False)
+async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+```
+
+- Create backend/models.py with SQLAlchemy 2.0 models:
+  * User: id, email, display_name, created_at, total_score
+  * Session: id, user_id, race_id, started_at, ended_at, final_score
+  * Prediction: id, session_id, prediction_id, locked_at, resolved, points
+  * StrategyDecision: id, session_id, lap, driver, action, verdict, points
+  * Reaction: id, session_id, lap, reaction_type, timestamp
+  * AgentCall: id, session_id, agent_name, model, latency_ms, tokens_in,
+    tokens_out, cost_usd, success (for cost tracking)
+
+- Add Alembic for migrations: alembic init alembic
+- Generate initial migration, apply in Dockerfile before uvicorn starts
+
+
+ADD REDIS:
+- Use Cloud Memorystore (Redis) on GCP
+- Add to requirements.txt: redis[hiredis]>=5.0
+- Create backend/cache.py with async Redis client:
+
+```python
+import redis.asyncio as redis
+
+redis_client = redis.from_url(settings.redis_url, decode_responses=True)
+```
+
+- Use Redis for:
+  * Live race state cache (key: race:state, TTL: 5 seconds)
+  * Agent response cache (key: agent:{agent_name}:{hash(input)}, TTL: 60s)
+  * Rate limiting (key: ratelimit:{user_id}:{endpoint}, TTL: 60s)
+  * SSE pub/sub fan-out (channel: race_events)
+
+
+## 1.3 Structured Logging & Observability
+
+REPLACE print() WITH STRUCTURED LOGS:
+- Add to requirements.txt: structlog, python-json-logger
+- Create backend/logging_config.py:
+
+```python
+import structlog
+
+structlog.configure(
+    processors=[
+        structlog.contextvars.merge_contextvars,
+        structlog.processors.add_log_level,
+        structlog.processors.TimeStamper(fmt="iso"),
+        structlog.processors.JSONRenderer()
+    ],
+    wrapper_class=structlog.make_filtering_bound_logger(
+        logging.INFO if settings.environment == "production" else logging.DEBUG
+    ),
+)
+
+logger = structlog.get_logger()
+```
+
+- Log every agent call with: agent_name, model, latency, tokens, cost, success
+- Log every API request with: method, path, status, duration, user_id
+- Log race events: pit_window, safety_car, overtake with lap number
+
+
+ADD OPENTELEMETRY TRACING (optional but recommended):
+- Add: opentelemetry-api, opentelemetry-sdk, 
+  opentelemetry-instrumentation-fastapi
+- Export traces to GCP Cloud Trace
+- Instrument: FastAPI requests, agent calls, database queries, Redis ops
+
+
+ADD SENTRY FOR ERROR TRACKING:
+- Add: sentry-sdk[fastapi]
+- Initialize in main.py:
+
+```python
+import sentry_sdk
+
+if settings.sentry_dsn:
+    sentry_sdk.init(dsn=settings.sentry_dsn, environment=settings.environment)
+```
+
+
+================================================================================
+PHASE 2 — AGENT PRODUCTION HARDENING (1-2 days)
+================================================================================
+
+## 2.1 Convert to Gemini SDK Properly
+
+CURRENT STATE: agents.py likely has basic Gemini calls
+UPGRADE TO:
+- Use google-generativeai Python SDK (if not already)
+- Add to requirements.txt: google-generativeai>=0.8.0
+- Proper error handling with exponential backoff:
+
+```python
+import google.generativeai as genai
+from tenacity import retry, stop_after_attempt, wait_exponential
+
+genai.configure(api_key=settings.gemini_api_key)
+
+@retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
+async def call_gemini(prompt: str, model: str = "gemini-2.0-flash-exp"):
+    model_obj = genai.GenerativeModel(model)
+    response = await model_obj.generate_content_async(prompt)
+    return response.text
+```
+
+
+## 2.2 Tool Use for Agents
+
+Gemini supports function calling. Update agents.py:
+- Define tools as dicts matching Gemini's schema
+- Agent calls include tools= parameter
+- Handle tool_calls in response, execute, feed back
+- Example for Commentary agent:
+
+```python
+tools = [
+    {
+        "name": "get_race_state",
+        "description": "Get current positions, gaps, tyres for all drivers",
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": []
+        }
+    },
+    {
+        "name": "get_driver_history",
+        "description": "Get last N lap times for a driver",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "driver_code": {"type": "string"},
+                "laps": {"type": "integer", "default": 5}
+            },
+            "required": ["driver_code"]
+        }
+    }
+]
+
+async def commentary_agent(question: str, sim: RaceSimulator):
+    model = genai.GenerativeModel("gemini-2.0-flash-exp", tools=tools)
+    chat = model.start_chat()
+    
+    response = await chat.send_message_async(question)
+    
+    # Handle tool calls
+    while response.candidates[0].content.parts[0].function_call:
+        tool_call = response.candidates[0].content.parts[0].function_call
+        result = execute_tool(tool_call.name, dict(tool_call.args), sim)
+        response = await chat.send_message_async(
+            genai.protos.Content(parts=[
+                genai.protos.Part(function_response=genai.protos.FunctionResponse(
+                    name=tool_call.name,
+                    response={"result": result}
+                ))
+            ])
+        )
+    
+    return response.text
+```
+
+
+## 2.3 Agent Cost Tracking & Budget Caps
+
+ADD TO EVERY AGENT CALL:
+- Track tokens_in, tokens_out from response metadata
+- Calculate cost using Gemini pricing (check docs for current rates)
+- Write to AgentCall table
+- Check per-session spend before invoking, reject if > cap:
+
+```python
+async def check_budget(session_id: str):
+    async with async_session() as db:
+        total = await db.scalar(
+            select(func.sum(AgentCall.cost_usd))
+            .where(AgentCall.session_id == session_id)
+        )
+        if total and total > settings.max_agent_cost_per_session:
+            raise HTTPException(429, "Session budget exceeded")
+```
+
+
+## 2.4 Agent Prompt Versioning
+
+MOVE PROMPTS OUT OF CODE:
+- Create backend/prompts/ directory
+- One .txt file per agent: engineer_v1.txt, commentary_v1.txt, etc.
+- Load at startup, cache in memory
+- Log the prompt version used with every agent call for A/B testing later
+- Example:
+
+```python
+PROMPTS = {}
+
+def load_prompts():
+    for path in Path("backend/prompts").glob("*.txt"):
+        PROMPTS[path.stem] = path.read_text()
+
+# In agent call
+prompt_version = "commentary_v1"
+system_prompt = PROMPTS[prompt_version]
+# ... log prompt_version in AgentCall record
+```
+
+
+## 2.5 Agent Response Caching
+
+ADD CACHING FOR IDENTICAL QUERIES:
+- Before calling agent, check Redis:
+
+```python
+cache_key = f"agent:{agent_name}:{hash(input_dict)}"
+cached = await redis_client.get(cache_key)
+if cached:
+    return json.loads(cached)
+
+# Call agent
+result = await agent_fn(...)
+await redis_client.setex(cache_key, 60, json.dumps(result))
+```
+
+- Helps when multiple users ask "Why is Leclerc slow?" at the same moment
+
+
+## 2.6 Agent System Prompts (PRODUCTION QUALITY)
+
+Create backend/prompts/engineer_v1.txt:
+```
+You are the race engineer agent for an F1 second-screen app. You produce short, 
+urgent radio-style calls when key race events happen.
+
+STYLE:
+- Like a real F1 engineer talking to a driver
+- Under 15 words total
+- No fluff, no pleasantries
+- Use driver codes (NOR, VER, LEC)
+- Cite gaps in seconds
+- Urgent tone but not panicked
+
+PROCESS:
+1. Call get_race_state to see current positions, gaps, tyres
+2. Optionally call get_driver_history if pace is relevant
+3. Produce ONE radio call
+
+EXAMPLES:
+- "Verstappen pit window opens lap 40. Undercut threat 4.2s behind."
+- "Safety car deployed turn 6. Box now or hold position."
+- "Norris tyres 23 laps old. Degrading 0.4s per lap."
+
+Never speculate without data. Always call tools first.
+```
+
+Create backend/prompts/commentary_v1.txt:
+```
+You are an F1 commentary agent like Sky Sports' Crofty + Brundle combined. 
+You answer fan questions in 2 sentences max.
+
+STYLE:
+- Knowledgeable but conversational
+- Specific, not generic
+- Cite actual numbers (lap times, gaps, tyre ages) from tools
+- No speculation without data
+
+PROCESS:
+1. Always call get_race_state first
+2. Call get_driver_history when the question is about pace or form
+3. Answer in exactly 2 sentences
+
+EXAMPLES:
+User: "Why is Leclerc slow?"
+Agent: [calls get_race_state, sees LEC on mediums L23, degrading]
+"Leclerc's mediums are 23 laps old and degrading fast — he's lost half a 
+second a lap since lap 33. A pit stop is overdue but he'd come out behind 
+the Sainz/Hamilton train."
+
+User: "Can Norris hold the lead?"
+Agent: [calls get_race_state, calls get_driver_history for NOR and VER]
+"Norris has a 4.2s gap on Verstappen but his mediums are 18 laps old while 
+Verstappen's hards are fresher at 22 laps. The undercut window opens lap 40 
+— Verstappen will likely pit first."
+```
+
+Create backend/prompts/strategist_v1.txt:
+```
+You are the chief strategist agent. The user has made a pit-stop decision 
+and you must judge it.
+
+PROCESS:
+1. Call get_race_state to see current lap, driver status, gaps, tyres
+2. Call simulate_strategy with the user's choice (box or stay_out)
+3. Call simulate_strategy with the OPPOSITE choice (counterfactual)
+4. Compare outcomes
+5. Award points:
+   - +30 if user's call gains 2+ positions vs counterfactual
+   - +20 if user gains 1 position
+   - +10 if same outcome with small time gain (<2s)
+   - -15 if user loses 1+ positions
+6. Return JSON ONLY, no prose before or after
+
+OUTPUT FORMAT (JSON only):
+{
+  "verdict": "good" | "neutral" | "bad",
+  "points": <integer>,
+  "reasoning": "<two-sentence explanation citing simulated positions>"
+}
+
+EXAMPLE:
+User chose: box (for NOR on lap 40)
+Simulation: box → finishes P1, +3.1s ahead
+Counterfactual: stay_out → finishes P2, loses lead on lap 43
+
+Output:
+{
+  "verdict": "good",
+  "points": 30,
+  "reasoning": "Boxing now gives you fresh hards before Verstappen can 
+  undercut, finishing 3 seconds ahead instead of losing the lead. Staying 
+  out would have dropped you to P2 when tyres fell off lap 43."
+}
+```
+
+Create backend/prompts/oracle_v1.txt:
+```
+You are the Oracle agent. You generate 4 predictions a fan can lock in for 
+the next 10 laps of an F1 race.
+
+PROCESS:
+1. Call get_race_state to see lap, positions, gaps, tyres, tyre ages
+2. Optionally call get_driver_history to spot pace trends
+3. Generate exactly 4 predictions that are SPECIFIC to this moment in this race
+4. Mix safe (likely) and bold (long-shot) calls
+5. Assign point values:
+   - 10-15 for likely calls
+   - 25-35 for medium odds
+   - 50+ for long shots
+6. Each prediction must be settleable by checking race state at a specific lap
+
+OUTPUT FORMAT (JSON array only, no prose):
+[
+  {
+    "id": "p1",
+    "text": "<human-readable prediction>",
+    "points": <integer>,
+    "resolves_at_lap": <integer>,
+    "check": {
+      "type": "position" | "pit" | "safety_car" | "overtake",
+      ...type-specific fields...
+    }
+  },
+  ...repeat for 4 predictions total
+]
+
+CHECK TYPES:
+- position: {"type": "position", "driver": "VER", "max_position": 2}
+  → VER finishes in top 2
+- pit: {"type": "pit", "driver": "LEC", "by_lap": 45}
+  → LEC pits by lap 45
+- safety_car: {"type": "safety_car", "by_lap": 50}
+  → SC deployed before lap 50
+- overtake: {"type": "overtake", "attacker": "NOR", "defender": "VER", 
+  "by_lap": 48}
+  → NOR passes VER by lap 48
+
+EXAMPLE OUTPUT:
+[
+  {
+    "id": "p1",
+    "text": "Verstappen pits on lap 39 or 40",
+    "points": 15,
+    "resolves_at_lap": 40,
+    "check": {"type": "pit", "driver": "VER", "by_lap": 40}
+  },
+  {
+    "id": "p2",
+    "text": "Safety car in next 5 laps",
+    "points": 40,
+    "resolves_at_lap": 45,
+    "check": {"type": "safety_car", "by_lap": 45}
+  },
+  {
+    "id": "p3",
+    "text": "Leclerc overtakes Russell by lap 45",
+    "points": 25,
+    "resolves_at_lap": 45,
+    "check": {"type": "overtake", "attacker": "LEC", "defender": "RUS", 
+    "by_lap": 45}
+  },
+  {
+    "id": "p4",
+    "text": "Norris finishes on podium",
+    "points": 10,
+    "resolves_at_lap": 78,
+    "check": {"type": "position", "driver": "NOR", "max_position": 3}
+  }
+]
+```
+
+
+================================================================================
+PHASE 3 — API PRODUCTION HARDENING (1-2 days)
+================================================================================
+
+## 3.1 Authentication & User Sessions
+
+ADD AUTH:
+- Use Firebase Auth (Google's own, works well with GCP)
+- Add to requirements.txt: firebase-admin
+- Initialize in main.py:
+
+```python
+import firebase_admin
+from firebase_admin import auth
+
+firebase_admin.initialize_app()
+```
+
+- Middleware to verify Firebase ID tokens:
+
+```python
+from fastapi import Depends, HTTPException, Header
+
+async def get_current_user(authorization: str = Header(None)) -> str:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(401, "Missing token")
+    token = authorization.split(" ")[1]
+    try:
+        decoded = auth.verify_id_token(token)
+        return decoded["uid"]
+    except:
+        raise HTTPException(401, "Invalid token")
+```
+
+- Protect endpoints:
+
+```python
+@app.post("/v1/strategy")
+async def strategy(req: StrategyRequest, user_id: str = Depends(get_current_user)):
+    # ... existing logic, now with user_id
+```
+
+ADD ANONYMOUS MODE:
+- If no auth header, generate a session-scoped guest ID
+- Store in Redis with TTL matching race duration
+- Score persists only during race; prompt sign-up at end
+
+
+## 3.2 Rate Limiting
+
+ADD PER-USER LIMITS:
+- Use Redis for sliding window counters
+- Create backend/rate_limit.py:
+
+```python
+from fastapi import HTTPException
+
+async def rate_limit(user_id: str, endpoint: str, limit: int, window: int = 60):
+    key = f"ratelimit:{user_id}:{endpoint}"
+    count = await redis_client.incr(key)
+    if count == 1:
+        await redis_client.expire(key, window)
+    if count > limit:
+        raise HTTPException(429, "Rate limit exceeded")
+```
+
+- Apply to:
+  * /v1/ask — 10 requests/minute
+  * /v1/react — 60 requests/minute (but debounce client-side too)
+  * /v1/strategy — once per strategy window (enforce with state flag)
+
+
+## 3.3 Input Validation & Output Sanitization
+
+ALREADY USING PYDANTIC (good), but ADD:
+- Stricter validation on string fields: max length, regex patterns
+- Example:
+
+```python
+class AskRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=500)
+```
+
+- Sanitize agent output before sending to client (treat as untrusted):
+
+```python
+import html
+
+def sanitize_agent_output(text: str) -> str:
+    return html.escape(text)
+```
+
+
+## 3.4 API Versioning
+
+NAMESPACE ALL ENDPOINTS:
+- Change /ask → /v1/ask, /strategy → /v1/strategy, etc.
+- Add version to path: app.include_router(v1_router, prefix="/v1")
+- When you change schemas later, create v2 router, keep v1 for backcompat
+
+
+## 3.5 Health Checks
+
+ADD ENDPOINTS:
+- /healthz — liveness (returns 200 if app is running)
+- /readyz — readiness (checks DB, Redis, returns 200 if dependencies healthy)
+- Cloud Run uses these for rolling updates
+
+```python
+@app.get("/healthz")
+async def healthz():
+    return {"status": "ok"}
+
+@app.get("/readyz")
+async def readyz():
+    try:
+        await redis_client.ping()
+        async with async_session() as db:
+            await db.execute(text("SELECT 1"))
+        return {"status": "ready"}
+    except Exception as e:
+        raise HTTPException(503, f"Not ready: {e}")
+```
+
+
+================================================================================
+PHASE 4 — FRONTEND PRODUCTION HARDENING (1-2 days)
+================================================================================
+
+## 4.1 Design System Implementation
+
+REPLACE VANILLA CSS WITH A DESIGN SYSTEM.
+
+The design follows an editorial, minimal aesthetic — like Financial Times or
+Linear, NOT a typical sports app. The race is the drama; the UI recedes.
+
+Create frontend/src/styles/tokens.css:
+
+```css
+/* Design tokens — F1 editorial look, not sports-app generic */
+:root {
+  /* Colors */
+  --color-bg-primary: #FAFAF8;
+  --color-bg-secondary: #FFFFFF;
+  --color-bg-tertiary: #F1EFE8;
+  
+  --color-text-primary: #0A0A0A;
+  --color-text-secondary: #6B6B66;
+  --color-text-tertiary: #9C9A92;
+  
+  --color-border-primary: rgba(10, 10, 10, 0.15);
+  --color-border-secondary: rgba(10, 10, 10, 0.08);
+  
+  /* Semantic colors */
+  --color-info: #378ADD;
+  --color-info-bg: #E6F1FB;
+  --color-info-text: #0C447C;
+  
+  --color-success: #1D9E75;
+  --color-success-bg: #E1F5EE;
+  --color-success-text: #085041;
+  
+  --color-danger: #E24B4A;
+  --color-danger-bg: #FCEBEB;
+  --color-danger-text: #791F1F;
+  
+  --color-warning: #BA7517;
+  --color-warning-bg: #FAEEDA;
+  --color-warning-text: #633806;
+  
+  /* Team colors (use ONLY for 4px-wide team bars, nowhere else) */
+  --team-mclaren: #FF8000;
+  --team-redbull: #1E3A8A;
+  --team-ferrari: #DC2626;
+  --team-mercedes: #06B6D4;
+  --team-aston: #065F46;
+  --team-alpine: #0EA5E9;
+  
+  /* Spacing scale (4px base) */
+  --space-1: 0.25rem;  /* 4px */
+  --space-2: 0.5rem;   /* 8px */
+  --space-3: 0.75rem;  /* 12px */
+  --space-4: 1rem;     /* 16px */
+  --space-5: 1.25rem;  /* 20px */
+  --space-6: 1.5rem;   /* 24px */
+  --space-8: 2rem;     /* 32px */
+  
+  /* Typography */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "SF Mono", Consolas, "Liberation Mono", monospace;
+  
+  --text-xs: 0.75rem;    /* 12px */
+  --text-sm: 0.875rem;   /* 14px */
+  --text-base: 1rem;     /* 16px */
+  --text-lg: 1.125rem;   /* 18px */
+  --text-xl: 1.25rem;    /* 20px */
+  
+  --weight-regular: 400;
+  --weight-medium: 500;
+  /* Never use 600 or 700 — they look heavy */
+  
+  /* Border radius */
+  --radius-sm: 0.375rem;  /* 6px */
+  --radius-md: 0.5rem;    /* 8px */
+  --radius-lg: 0.75rem;   /* 12px */
+  
+  /* Shadows (minimal, use sparingly) */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.05);
+  
+  /* Animation */
+  --duration-fast: 150ms;
+  --duration-base: 200ms;
+  --easing: cubic-bezier(0.4, 0, 0.2, 1);
+}
+```
+
+Create frontend/src/styles/global.css:
+
+```css
+@import './tokens.css';
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  font-weight: var(--weight-regular);
+  color: var(--color-text-primary);
+  background: var(--color-bg-primary);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Component primitives */
+.card {
+  background: var(--color-bg-secondary);
+  border: 1px solid var(--color-border-primary);
+  border-radius: var(--radius-lg);
+  padding: var(--space-4);
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+}
+
+.pill-info {
+  background: var(--color-info-bg);
+  color: var(--color-info-text);
+}
+
+.pill-success {
+  background: var(--color-success-bg);
+  color: var(--color-success-text);
+}
+
+.pill-danger {
+  background: var(--color-danger-bg);
+  color: var(--color-danger-text);
+}
+
+.pill-warning {
+  background: var(--color-warning-bg);
+  color: var(--color-warning-text);
+}
+
+.btn {
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid var(--color-border-primary);
+  border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  background: var(--color-bg-secondary);
+  color: var(--color-text-primary);
+  cursor: pointer;
+  transition: all var(--duration-base) var(--easing);
+  font-family: var(--font-sans);
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--color-bg-tertiary);
+  border-color: var(--color-border-secondary);
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn-primary {
+  background: var(--color-text-primary);
+  color: var(--color-bg-primary);
+  border-color: var(--color-text-primary);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: #1a1a1a;
+}
+
+/* Text utilities */
+.text-muted {
+  color: var(--color-text-secondary);
+}
+
+.text-tertiary {
+  color: var(--color-text-tertiary);
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Skeleton loaders */
+.skeleton {
+  background: linear-gradient(
+    90deg,
+    var(--color-bg-tertiary) 0%,
+    var(--color-bg-secondary) 50%,
+    var(--color-bg-tertiary) 100%
+  );
+  background-size: 200% 100%;
+  animation: skeleton-pulse 1.5s ease-in-out infinite;
+  border-radius: var(--radius-sm);
+}
+
+@keyframes skeleton-pulse {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.skeleton-row {
+  height: 44px;
+  margin-bottom: var(--space-2);
+}
+
+/* Animations */
+@keyframes slide-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-in {
+  animation: slide-in var(--duration-base) var(--easing);
+}
+
+/* Status cards for agent responses */
+.status-card {
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid;
+  font-size: var(--text-sm);
+}
+
+.status-card-info {
+  background: var(--color-info-bg);
+  border-color: var(--color-info);
+  color: var(--color-info-text);
+}
+
+.status-card-success {
+  background: var(--color-success-bg);
+  border-color: var(--color-success);
+  color: var(--color-success-text);
+}
+
+.status-card-danger {
+  background: var(--color-danger-bg);
+  border-color: var(--color-danger);
+  color: var(--color-danger-text);
+}
+
+.status-card-warning {
+  background: var(--color-warning-bg);
+  border-color: var(--color-warning);
+  color: var(--color-warning-text);
+}
+
+/* DESIGN RULES — DO NOT VIOLATE:
+   - NO gradients except skeleton loader
+   - NO drop shadows except shadow-sm on cards when needed
+   - NO neon effects, NO glow
+   - NO dark backgrounds on containers (transparent or white only)
+   - Team colors ONLY for 4px team bars, never fill entire cards
+   - Two font weights only: 400 and 500
+   - Sentence case everywhere, never Title Case or ALL CAPS
+   - Color is never the sole signal (always icon + color + text)
+*/
+```
+
+Create frontend/src/styles/layout.css:
+
+```css
+/* Layout primitives for the four-pillar interface */
+
+.app-container {
+  max-width: 1100px;
+  margin: 0 auto;
+  padding: var(--space-4);
+}
+
+@media (min-width: 768px) {
+  .app-container {
+    padding: var(--space-6);
+  }
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: var(--space-5);
+}
+
+.header-left h1 {
+  font-size: var(--text-xl);
+  font-weight: var(--weight-medium);
+  margin-bottom: var(--space-1);
+}
+
+.header-meta {
+  font-size: var(--text-xs);
+  color: var(--color-text-secondary);
+}
+
+.header-right {
+  text-align: right;
+}
+
+.score-label {
+  font-size: var(--text-xs);
+  color: var(--color-text-secondary);
+  margin-bottom: var(--space-1);
+}
+
+.score-value {
+  font-size: 2rem;
+  font-weight: var(--weight-medium);
+}
+
+.tabs {
+  display: flex;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  margin-bottom: var(--space-4);
+}
+
+.tab {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border-primary);
+  border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+  background: var(--color-bg-secondary);
+  color: var(--color-text-primary);
+  cursor: pointer;
+  transition: all var(--duration-base) var(--easing);
+  font-weight: var(--weight-medium);
+}
+
+.tab:hover:not(.tab-active) {
+  background: var(--color-bg-tertiary);
+}
+
+.tab-active {
+  background: var(--color-text-primary);
+  color: var(--color-bg-primary);
+  border-color: var(--color-text-primary);
+}
+
+.main-grid {
+  display: grid;
+  gap: var(--space-4);
+}
+
+@media (min-width: 1024px) {
+  .main-grid {
+    grid-template-columns: 2fr 1fr;
+  }
+}
+
+.pillar-content {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+```
+
+REFACTOR EXISTING CSS:
+- Move ALL inline styles to these tokens
+- Replace hardcoded colors (#FF8000, etc) with var() references
+- Team colors only for 4px bars, never card backgrounds
+- Example refactor:
+  
+  BEFORE:
+  ```jsx
+  <div style={{background: '#FF8000', padding: '16px'}}>
+  ```
+  
+  AFTER:
+  ```jsx
+  <div className="team-bar" style={{background: 'var(--team-mclaren)'}} />
+  ```
+
+
+## 4.2 Error Boundaries
+
+ADD TO FRONTEND:
+- Create src/components/ErrorBoundary.jsx:
+
+```jsx
+import React from 'react'
+
+class ErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props)
+    this.state = { hasError: false }
+  }
+  
+  static getDerivedStateFromError(error) {
+    return { hasError: true }
+  }
+  
+  componentDidCatch(error, info) {
+    console.error('ErrorBoundary caught:', error, info)
+    // Send to Sentry if configured
+  }
+  
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="card" style={{ textAlign: 'center', padding: 'var(--space-8)' }}>
+          <h2 style={{ marginBottom: 'var(--space-2)' }}>Something went wrong</h2>
+          <p className="text-muted" style={{ marginBottom: 'var(--space-4)' }}>
+            Refresh to continue watching the race.
+          </p>
+          <button className="btn btn-primary" onClick={() => window.location.reload()}>
+            Reload app
+          </button>
+        </div>
+      )
+    }
+    return this.props.children
+  }
+}
+
+export default ErrorBoundary
+```
+
+- Wrap each pillar in App.jsx:
+
+```jsx
+<ErrorBoundary>
+  <LiveGrid race={race} />
+</ErrorBoundary>
+```
+
+
+## 4.3 Loading & Empty States
+
+ADD TO EVERY COMPONENT:
+- Skeleton loaders while SSE connects
+- Empty states with helpful copy when no data yet
+- Example for LiveGrid.jsx:
+
+```jsx
+if (!race) {
+  return (
+    <div className="card">
+      <div className="skeleton-row" />
+      <div className="skeleton-row" />
+      <div className="skeleton-row" />
+      <div className="skeleton-row" />
+      <div className="skeleton-row" />
+    </div>
+  )
+}
+```
+
+- Example empty state for Predict.jsx:
+
+```jsx
+if (!predictions.length) {
+  return (
+    <div className="card">
+      <p className="text-muted">
+        Oracle agent is reading the race and generating predictions... 
+        This usually takes 10-15 seconds.
+      </p>
+    </div>
+  )
+}
+```
+
+
+## 4.4 Reconnection Logic
+
+IMPROVE SSE HANDLING:
+- Current: EventSource probably disconnects silently on errors
+- Add reconnection with exponential backoff:
+
+```js
+let reconnectDelay = 1000
+let es
+let connectionState = 'connecting'
+
+function connect() {
+  es = new EventSource(`${API}/v1/stream`)
+  
+  es.onopen = () => {
+    console.log('SSE connected')
+    reconnectDelay = 1000
+    setConnectionState('connected')
+  }
+  
+  es.onmessage = (e) => {
+    // ... existing message handling
+  }
+  
+  es.onerror = () => {
+    console.warn('SSE error, reconnecting...')
+    es.close()
+    setConnectionState('reconnecting')
+    setTimeout(() => {
+      reconnectDelay = Math.min(reconnectDelay * 2, 30000)
+      connect()
+    }, reconnectDelay)
+  }
+}
+```
+
+- Show banner when reconnecting:
+
+```jsx
+{connectionState === 'reconnecting' && (
+  <div className="reconnect-banner">
+    <span>Reconnecting to race...</span>
+  </div>
+)}
+```
+
+```css
+.reconnect-banner {
+  position: fixed;
+  top: var(--space-4);
+  left: 50%;
+  transform: translateX(-50%);
+  background: var(--color-warning-bg);
+  color: var(--color-warning-text);
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-warning);
+  font-size: var(--text-sm);
+  z-index: 1000;
+  animation: slide-in var(--duration-base) var(--easing);
+}
+```
+
+
+## 4.5 Performance Budget
+
+TARGET METRICS:
+- Initial load LCP < 2.5s on 4G
+- SSE first event within 500ms of connection
+- Total JS bundle < 200KB gzipped
+- No layout shifts (CLS = 0)
+
+ADD TO VITE CONFIG (vite.config.js):
+
+```js
+import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react'
+
+export default defineConfig({
+  plugins: [react()],
+  build: {
+    target: 'es2020',
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'react-vendor': ['react', 'react-dom']
+        }
+      }
+    }
+  },
+  server: { port: 5173 }
+})
+```
+
+RUN LIGHTHOUSE:
+- Before deploying, run Lighthouse in CI
+- Fail build if performance score < 90
+
+
+## 4.6 Accessibility
+
+ALREADY MOSTLY THERE, but ADD:
+- Semantic HTML: <main>, <header>, <section>, <article>
+- ARIA labels on icon-only buttons:
+  ```jsx
+  <button aria-label="Send reaction: Fire">🔥</button>
+  ```
+- Focus rings visible (never `outline: none` without replacement)
+- Keyboard navigation works everywhere (tab through pillars, enter to select)
+- prefers-reduced-motion support:
+  ```css
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+  ```
+
+
+================================================================================
+PHASE 5 — INFRASTRUCTURE & DEPLOYMENT (1 day)
+================================================================================
+
+## 5.1 Update Dockerfile
+
+CURRENT: Multi-stage with frontend build + Python runtime
+IMPROVE:
+
+```dockerfile
+# Stage 1: Build frontend
+FROM node:20-alpine AS frontend-build
+WORKDIR /app/frontend
+COPY frontend/package*.json ./
+RUN npm ci
+COPY frontend/ ./
+RUN npm run build
+
+# Stage 2: Python runtime
+FROM python:3.11-slim
+WORKDIR /app
+
+# Install system dependencies
+RUN apt-get update && apt-get install -y \
+    postgresql-client \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Python dependencies
+COPY backend/requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Copy backend code
+COPY backend/ ./backend/
+
+# Copy built frontend
+COPY --from=frontend-build /app/frontend/dist ./frontend/dist
+
+# Run migrations on startup, then start server
+COPY docker-entrypoint.sh ./
+RUN chmod +x docker-entrypoint.sh
+
+EXPOSE 8080
+
+ENTRYPOINT ["./docker-entrypoint.sh"]
+```
+
+Create docker-entrypoint.sh:
+
+```bash
+#!/bin/bash
+set -e
+
+# Run migrations
+cd backend
+alembic upgrade head
+
+# Start server
+cd ..
+uvicorn backend.main:app --host 0.0.0.0 --port 8080 --workers 2
+```
+
+
+## 5.2 Environment Variables for Cloud Run
+
+UPDATE CLOUD RUN DEPLOYMENT:
+
+```bash
+gcloud run deploy f1-second-screen \
+  --source . \
+  --platform managed \
+  --region us-central1 \
+  --allow-unauthenticated \
+  --set-env-vars="GEMINI_API_KEY=${GEMINI_API_KEY}" \
+  --set-env-vars="ENVIRONMENT=production" \
+  --set-env-vars="DATABASE_URL=${DATABASE_URL}" \
+  --set-env-vars="REDIS_URL=${REDIS_URL}" \
+  --set-env-vars="SENTRY_DSN=${SENTRY_DSN}" \
+  --set-env-vars="CORS_ORIGINS=https://yourdomain.com" \
+  --min-instances=1 \
+  --max-instances=10 \
+  --memory=1Gi \
+  --cpu=2 \
+  --timeout=60s
+```
+
+
+## 5.3 Set Up Cloud SQL & Redis
+
+CREATE POSTGRES INSTANCE:
+
+```bash
+gcloud sql instances create f1-db \
+  --database-version=POSTGRES_15 \
+  --tier=db-g1-small \
+  --region=us-central1
+
+gcloud sql databases create f1_production --instance=f1-db
+
+# Connect Cloud Run to Cloud SQL via socket
+gcloud run services update f1-second-screen \
+  --add-cloudsql-instances=PROJECT_ID:us-central1:f1-db
+```
+
+CREATE REDIS INSTANCE:
+
+```bash
+gcloud redis instances create f1-cache \
+  --size=1 \
+  --region=us-central1 \
+  --redis-version=redis_7_0
+```
+
+UPDATE DATABASE_URL in Cloud Run env vars:
+```
+postgresql+asyncpg://USER:PASS@/f1_production?host=/cloudsql/PROJECT_ID:us-central1:f1-db
+```
+
+
+## 5.4 CI/CD with GitHub Actions
+
+CREATE .github/workflows/deploy.yml:
+
+```yaml
+name: Deploy to Cloud Run
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v1
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+      
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v1
+      
+      - name: Deploy to Cloud Run
+        run: |
+          gcloud run deploy f1-second-screen \
+            --source . \
+            --region us-central1 \
+            --platform managed \
+            --set-env-vars="GEMINI_API_KEY=${{ secrets.GEMINI_API_KEY }}" \
+            --set-env-vars="DATABASE_URL=${{ secrets.DATABASE_URL }}" \
+            --set-env-vars="REDIS_URL=${{ secrets.REDIS_URL }}" \
+            --set-env-vars="SENTRY_DSN=${{ secrets.SENTRY_DSN }}"
+```
+
+
+## 5.5 Monitoring & Alerts
+
+SET UP IN GCP CONSOLE:
+- Cloud Monitoring dashboard with:
+  * Request rate (req/sec)
+  * Error rate (5xx responses)
+  * Agent latency (p50, p95, p99)
+  * Cost per session (from AgentCall table)
+  * Active SSE connections
+  
+- Alerting policies:
+  * Error rate > 1% for 5 minutes
+  * p95 agent latency > 3 seconds for 5 minutes
+  * Cost per session > $1.00
+  * No successful health checks for 2 minutes
+
+
+================================================================================
+PHASE 6 — TESTING & QUALITY (1 day)
+================================================================================
+
+## 6.1 Backend Tests
+
+ADD TO backend/tests/:
+- test_agents.py — mock Gemini API, test tool loops
+- test_simulator.py — verify lap advancement, tyre degradation math
+- test_api.py — FastAPI test client, cover all endpoints
+- test_rate_limit.py — verify limits enforced
+
+Example test:
+
+```python
+import pytest
+from httpx import AsyncClient
+from backend.main import app
+
+@pytest.mark.asyncio
+async def test_ask_endpoint():
+    async with AsyncClient(app=app, base_url="http://test") as ac:
+        response = await ac.post("/v1/ask", json={"question": "Why is Leclerc slow?"})
+    assert response.status_code == 200
+    assert "answer" in response.json()
+```
+
+RUN WITH:
+```bash
+cd backend
+pytest --cov=. --cov-report=html
+```
+
+
+## 6.2 Frontend Tests
+
+ADD TO frontend/src/__tests__/:
+- LiveGrid.test.jsx
+- Predict.test.jsx
+- React.test.jsx
+- Strategist.test.jsx
+
+Use Vitest + React Testing Library:
+
+```jsx
+import { render, screen } from '@testing-library/react'
+import { describe, it, expect } from 'vitest'
+import LiveGrid from '../components/LiveGrid'
+
+describe('LiveGrid', () => {
+  it('shows skeleton when no race data', () => {
+    render(<LiveGrid race={null} />)
+    expect(screen.getByText(/loading/i)).toBeInTheDocument()
+  })
+  
+  it('renders driver rows when race data present', () => {
+    const race = {
+      drivers: [
+        { code: 'NOR', name: 'Norris', position: 1, gap_to_leader: 0 }
+      ]
+    }
+    render(<LiveGrid race={race} />)
+    expect(screen.getByText(/NOR/)).toBeInTheDocument()
+  })
+})
+```
+
+
+## 6.3 E2E Tests
+
+ADD Playwright tests:
+
+```js
+// tests/e2e/race-flow.spec.js
+import { test, expect } from '@playwright/test'
+
+test('full race experience', async ({ page }) => {
+  await page.goto('http://localhost:5173')
+  
+  // Wait for SSE connection
+  await expect(page.locator('.header')).toContainText('Monaco')
+  
+  // Switch to Predict tab
+  await page.click('text=Predict')
+  await expect(page.locator('.card')).toContainText('prediction')
+  
+  // Lock a prediction
+  await page.click('button:has-text("Verstappen pits")')
+  await expect(page.locator('.pill-info')).toContainText('Locked')
+  
+  // Ask a question
+  await page.fill('input[placeholder*="Ask"]', 'Why is Leclerc slow?')
+  await page.click('button:has-text("Ask")')
+  await expect(page.locator('.text-sm')).toContainText('Leclerc', { timeout: 10000 })
+})
+```
+
+
+================================================================================
+DELIVERABLES
+================================================================================
+
+1. Fully production-ready codebase with all phases implemented
+2. Working CI/CD pipeline deploying to Cloud Run
+3. All monitoring, logging, and alerts configured
+4. README.md updated with:
+   - Production setup instructions
+   - Environment variables reference
+   - Architecture diagram
+   - Deployment guide
+   - Troubleshooting section
+5. docs/ directory with:
+   - API documentation (auto-generated from FastAPI)
+   - Agent prompt versioning strategy
+   - Cost monitoring dashboard guide
+   - Incident response runbook
+
+
+================================================================================
+OUT OF SCOPE FOR V1
+================================================================================
+
+- Native mobile apps (PWA is sufficient)
+- Dark mode
+- Multi-language support beyond i18n scaffolding
+- Push notifications
+- Social sharing features
+- Friend groups / multiplayer
+- Historical race replay
+- Season-long leaderboards
+
+
+================================================================================
+SUCCESS CRITERIA
+================================================================================
+
+TECHNICAL:
+- All Lighthouse scores > 90
+- p95 agent latency < 3s
+- Error rate < 0.1%
+- Zero downtime deployments
+- 100% uptime during race windows
+
+BUSINESS:
+- Cost per user per race < $0.50
+- Agent responses feel "live" (perceived latency < 1s for Engineer/Commentary)
+- Users complete at least 3 of 4 pillars per session
+- Score system drives re-engagement (users compare scores)
+
+QUALITY:
+- All tests passing in CI
+- No console errors in production
+- Accessibility audit passes WCAG 2.1 AA
+- Security scan passes (no critical CVEs)

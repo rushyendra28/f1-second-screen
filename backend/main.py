@@ -7,7 +7,7 @@ import json
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from race_sim import RaceSimulator
 from agents import engineer_callout, commentary_answer, strategist_score, oracle_generate
@@ -112,7 +112,7 @@ async def startup():
         # generate initial predictions after a brief delay so state is ready
         async def gen():
             await asyncio.sleep(5)
-            predictions.extend(json.loads(await oracle_generate(sim)))
+            predictions.extend(await oracle_generate(sim))
             await broadcast("predictions", {"items": predictions})
             
         asyncio.create_task(gen())
@@ -132,7 +132,7 @@ async def stream():
 
 
 class AskRequest(BaseModel):
-    question: str
+    question: str = Field(min_length=1, max_length=500)
 
 @app.post("/ask")
 async def ask(req: AskRequest):
@@ -192,6 +192,11 @@ async def react(req: ReactRequest):
     return {"counts": dict(reaction_counts)}
 
 
+@app.get("/healthz")
+async def healthz():
+    return {"status": "ok"}
+
+
 @app.get("/state")
 async def get_state():
     import datetime
@@ -218,12 +223,6 @@ async def get_state():
 
 # --- HISTORICAL F1 DATA via FastF1 ---
 
-import os
-import fastf1
-import traceback
-os.makedirs('/tmp/fastf1_cache', exist_ok=True)
-fastf1.Cache.enable_cache('/tmp/fastf1_cache')
-
 class HistoricalRequest(BaseModel):
     year: int
     location: str
@@ -233,7 +232,7 @@ class HistoricalRequest(BaseModel):
 async def get_historical_session(req: HistoricalRequest):
     def fetch_session():
         session = fastf1.get_session(req.year, req.location, req.session_type)
-        session.load(telemetry=False, weather=False, messages=False)
+        session.load(telemetry=True, weather=False, messages=False)
         
         drivers_data = []
         for drv in session.drivers:
@@ -253,20 +252,16 @@ async def get_historical_session(req: HistoricalRequest):
         import urllib.request
         import urllib.parse
         import re
-        import ssl
         video_id = None
         try:
             query = urllib.parse.quote(f"F1 {req.year} {req.location} Race Highlights Formula 1")
             url = f"https://www.youtube.com/results?search_query={query}"
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
             req_yt = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-            html = urllib.request.urlopen(req_yt, context=ctx).read().decode('utf-8')
+            html = urllib.request.urlopen(req_yt).read().decode('utf-8')
             video_ids = re.findall(r"watch\?v=([a-zA-Z0-9_-]{11})", html)
             if video_ids:
                 video_id = video_ids[0]
-        except:
+        except Exception:
             pass
             
         # Get circuit layout (fastest lap X, Y coordinates)
